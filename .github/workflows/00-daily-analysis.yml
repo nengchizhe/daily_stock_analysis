@@ -32,6 +32,8 @@ concurrency:
 jobs:
   analyze:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # 兼容误将 STOCK_LIST 配到同名 Environment variables 的场景；
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
     environment: STOCK_LIST
@@ -637,6 +639,110 @@ jobs:
               ok = NotificationService().send_to_feishu("\n".join(lines))
               print("Screening Feishu sent:", ok)
           PY
+
+      - name: 同步云端分析数据到 sync-data 分支
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os, sqlite3
+          from datetime import datetime, timezone
+
+          db_path = "data/stock_analysis.db"
+          if not os.path.exists(db_path):
+              print("No stock_analysis.db found, skipping sync export.")
+              raise SystemExit(0)
+
+          tables = [
+              "analysis_history",
+              "decision_signals",
+              "llm_usage",
+              "screening_runs",
+              "stock_daily",
+              "fundamental_snapshot",
+              "news_intel",
+          ]
+          conn = sqlite3.connect(db_path)
+          conn.row_factory = sqlite3.Row
+          cur = conn.cursor()
+          existing = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+          exported = {}
+          total_rows = 0
+          for t in tables:
+              if t in existing:
+                  rows = [dict(r) for r in cur.execute(f'SELECT * FROM "{t}"').fetchall()]
+                  exported[t] = rows
+                  total_rows += len(rows)
+          conn.close()
+
+          if total_rows == 0:
+              print("No cloud analysis rows to export.")
+              raise SystemExit(0)
+
+          os.makedirs("/tmp/sync_out", exist_ok=True)
+          ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+          run_num = os.environ.get("GITHUB_RUN_NUMBER", "0")
+          filename = f"run_{run_num}_{ts}.json"
+          bundle = {
+              "schema_version": 1,
+              "run_number": run_num,
+              "exported_at": datetime.now(timezone.utc).isoformat(),
+              "tables": exported,
+          }
+          with open(f"/tmp/sync_out/{filename}", "w", encoding="utf-8") as f:
+              json.dump(bundle, f, ensure_ascii=False)
+          with open("/tmp/sync_out/filename.txt", "w", encoding="utf-8") as f:
+              f.write(filename)
+          print(f"Exported {total_rows} rows across {len(exported)} tables -> {filename}")
+          PY
+
+          if [ ! -f /tmp/sync_out/filename.txt ]; then
+            exit 0
+          fi
+
+          FILENAME=$(cat /tmp/sync_out/filename.txt)
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          rm -rf /tmp/sync_repo
+          if git clone --depth 1 --branch sync-data "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" /tmp/sync_repo 2>/dev/null; then
+            cd /tmp/sync_repo
+          else
+            mkdir -p /tmp/sync_repo && cd /tmp/sync_repo
+            git init -b sync-data
+            git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          fi
+
+          mkdir -p runs
+          cp "/tmp/sync_out/${FILENAME}" "runs/${FILENAME}"
+          cp "/tmp/sync_out/${FILENAME}" "latest.json"
+
+          python - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+
+          runs_dir = "runs"
+          files = sorted([f for f in os.listdir(runs_dir) if f.endswith(".json")])
+          if len(files) > 60:
+              for old in files[:-60]:
+                  try:
+                      os.remove(os.path.join(runs_dir, old))
+                  except OSError:
+                      pass
+              files = files[-60:]
+
+          index = {
+              "updated_at": datetime.now(timezone.utc).isoformat(),
+              "latest": files[-1] if files else None,
+              "runs": files,
+          }
+          with open("index.json", "w", encoding="utf-8") as f:
+              json.dump(index, f, ensure_ascii=False, indent=2)
+          PY
+
+          git add runs index.json latest.json
+          git commit -m "chore(sync): export cloud analysis ${FILENAME}" || exit 0
+          git push -u origin sync-data
 
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
